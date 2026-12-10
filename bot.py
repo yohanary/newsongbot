@@ -1,4 +1,4 @@
-import os, re, json, shutil, socket, asyncio, logging, traceback, subprocess, requests
+import os, re, json, shutil, socket, asyncio, logging, traceback, subprocess, difflib, unicodedata, requests
 from shazamio import Shazam
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (ApplicationBuilder, MessageHandler, CommandHandler,
@@ -8,6 +8,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 TOKEN = os.getenv("BOT_TOKEN")
+GROQ_KEY = os.getenv("GROQ_API_KEY")
 WORK = os.path.abspath("work")
 os.makedirs(WORK, exist_ok=True)
 shazam = Shazam()
@@ -18,6 +19,11 @@ STYLE_LABELS = {
     "karaoke": "🎶 Karaoke",
     "pop": "💥 Pop",
     "neon": "🌈 Neon",
+}
+SOURCE_LABELS = {
+    "aligned": "✅ Lyrics asli audio se sync kiye (Whisper)",
+    "whisper": "🗣 Lyrics Whisper ne audio se sune (online lyrics match nahi hue)",
+    "lrc": "⚠️ Sirf Shazam timing use hui, sync approx hoga",
 }
 
 
@@ -54,6 +60,11 @@ def probe(path):
 def extract_audio(src, dst, start=0, length=25):
     run(["ffmpeg", "-y", "-ss", str(start), "-i", src, "-vn", "-ac", "1",
          "-ar", "44100", "-t", str(length), dst])
+
+
+def extract_full_audio(src, dst):
+    run(["ffmpeg", "-y", "-i", src, "-vn", "-ac", "1", "-ar", "16000",
+         "-b:a", "64k", "-t", "180", dst])
 
 
 async def identify(src, dur, d):
@@ -112,6 +123,123 @@ def fetch_lyrics(title, artist):
     return None
 
 
+# ---------- Whisper (Groq, free) + alignment ----------
+def whisper_words(path):
+    """Word-level timestamps from the real audio of the video."""
+    with open(path, "rb") as f:
+        r = requests.post(
+            "https://api.groq.com/openai/v1/audio/transcriptions",
+            headers={"Authorization": f"Bearer {GROQ_KEY}"},
+            files={"file": ("audio.mp3", f, "audio/mpeg")},
+            data={
+                "model": "whisper-large-v3-turbo",
+                "response_format": "verbose_json",
+                "timestamp_granularities[]": ["word"],
+                "temperature": "0",
+            },
+            timeout=120,
+        )
+    r.raise_for_status()
+    words = r.json().get("words") or []
+    return [w for w in words if str(w.get("word", "")).strip()]
+
+
+def norm(s):
+    s = unicodedata.normalize("NFKC", s).lower()
+    return re.sub(r"[^\w]+", "", s, flags=re.UNICODE)
+
+
+def align_lines(lrc_lines, words):
+    """For every LRC line return its real start time in the video, or None."""
+    wn = [norm(w["word"]) for w in words]
+    res = [None] * len(lrc_lines)
+    ptr = 0
+    for i, (_, text) in enumerate(lrc_lines):
+        toks = [norm(x) for x in text.split() if norm(x)]
+        if not toks:
+            continue
+        n = len(toks)
+        target = "".join(toks)
+        best_sc, best_win = 0.0, None
+        for a in range(ptr, min(len(words), ptr + 80)):
+            for L in (n - 1, n, n + 1):
+                if L < 1 or a + L > len(words):
+                    continue
+                sc = difflib.SequenceMatcher(None, target, "".join(wn[a:a + L])).ratio()
+                if sc > best_sc:
+                    best_sc, best_win = sc, (a, a + L)
+        if best_win and best_sc >= 0.6:
+            res[i] = float(words[best_win[0]]["start"])
+            ptr = best_win[1]
+    return res
+
+
+def compute_starts(lines, offset, matched):
+    idx = [i for i, m in enumerate(matched) if m is not None]
+    if not idx:
+        return [t - offset for t, _ in lines]
+    starts = []
+    for i, (t, _) in enumerate(lines):
+        if matched[i] is not None:
+            starts.append(matched[i])
+            continue
+        prev = max((j for j in idx if j < i), default=None)
+        nxt = min((j for j in idx if j > i), default=None)
+        if prev is not None and nxt is not None:
+            t0, t1 = lines[prev][0], lines[nxt][0]
+            s0, s1 = matched[prev], matched[nxt]
+            starts.append(s0 + (t - t0) * (s1 - s0) / (t1 - t0) if t1 > t0 else s0)
+        elif prev is not None:
+            starts.append(matched[prev] + (t - lines[prev][0]))
+        else:
+            starts.append(matched[nxt] - (lines[nxt][0] - t))
+    for i in range(1, len(starts)):
+        starts[i] = max(starts[i], starts[i - 1] + 0.05)
+    return starts
+
+
+def lrc_to_events(lines, starts):
+    ev = []
+    for i, (_, text) in enumerate(lines):
+        s = starts[i]
+        e = starts[i + 1] - 0.05 if i + 1 < len(lines) else s + 4
+        if e <= s:
+            e = s + 0.5
+        ev.append((s, min(e, s + 7), text))
+    return ev
+
+
+def group_words(words, max_words=7, gap=0.8):
+    lines, cur = [], []
+    for w in words:
+        if cur and (len(cur) >= max_words or w["start"] - cur[-1]["end"] > gap):
+            lines.append(cur)
+            cur = []
+        cur.append(w)
+    if cur:
+        lines.append(cur)
+    return [(l[0]["start"], l[-1]["end"] + 0.3, " ".join(x["word"].strip() for x in l))
+            for l in lines]
+
+
+def build_best_events(lines, offset, words):
+    if words and len(words) < 5:
+        words = None
+    if lines and words:
+        matched = align_lines(lines, words)
+        rate = sum(m is not None for m in matched) / len(lines)
+        print(f"align rate: {rate:.2f}")
+        if rate >= 0.3:
+            return lrc_to_events(lines, compute_starts(lines, offset, matched)), "aligned"
+    if words:
+        ev = group_words(words)
+        if ev:
+            return ev, "whisper"
+    if lines:
+        return lrc_to_events(lines, [t - offset for t, _ in lines]), "lrc"
+    return None, ""
+
+
 # ---------- subtitles (ASS) ----------
 def ass_time(t):
     cs = int(round(max(t, 0) * 100))
@@ -125,17 +253,14 @@ def clean_text(t):
     return t.replace("{", "(").replace("}", ")").replace("\\", "")
 
 
-def build_events(lines, offset, shift, video_dur):
-    events = []
-    for i, (t, text) in enumerate(lines):
-        end_song = lines[i + 1][0] - 0.05 if i + 1 < len(lines) else t + 4
-        end_song = min(end_song, t + 7)
-        start = t - offset + shift
-        end = end_song - offset + shift
-        if end <= 0 or start >= video_dur:
+def shift_events(events, shift, video_dur):
+    out = []
+    for s, e, text in events:
+        s2, e2 = s + shift, e + shift
+        if e2 <= 0 or s2 >= video_dur:
             continue
-        events.append((max(start, 0), min(end, video_dur), clean_text(text)))
-    return events
+        out.append((max(s2, 0), min(e2, video_dur), clean_text(text)))
+    return out
 
 
 def karaoke_text(text, dur):
@@ -187,7 +312,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 
 def render(job, style, shift):
-    events = build_events(job["lines"], job["offset"], shift, job["dur"])
+    events = shift_events(job["events"], shift, job["dur"])
     if not events:
         raise ValueError("no lyric lines inside this video")
     d = job["dir"]
@@ -226,7 +351,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def ping(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(f"pong from {socket.gethostname()} (pid {os.getpid()})")
+    await update.message.reply_text(
+        f"pong from {socket.gethostname()} (pid {os.getpid()})\n"
+        f"Whisper sync: {'ON' if GROQ_KEY else 'OFF (GROQ_API_KEY nahi hai)'}"
+    )
 
 
 async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -267,17 +395,30 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         await status.edit_text(f"🎵 {title} - {artist}\nLyrics dhundh raha hoon...")
         lines = await asyncio.to_thread(fetch_lyrics, title, artist)
-        if not lines:
-            await status.edit_text(f"🎵 {title} - {artist}\n\nIs song ke synced lyrics nahi mile 😕")
+
+        words = None
+        if GROQ_KEY:
+            await status.edit_text(f"🎵 {title} - {artist}\nAudio sun ke timing nikal raha hoon... 🧠")
+            try:
+                full = os.path.join(d, "full.mp3")
+                await asyncio.to_thread(extract_full_audio, src, full)
+                words = await asyncio.to_thread(whisper_words, full)
+                print("whisper words:", len(words))
+            except Exception:
+                print("whisper error:\n", traceback.format_exc())
+
+        events, source = build_best_events(lines, offset, words)
+        if not events:
+            await status.edit_text(f"🎵 {title} - {artist}\n\nLyrics nahi mile 😕")
             shutil.rmtree(d, ignore_errors=True)
             return
 
         context.user_data["job"] = dict(
-            dir=d, title=title, artist=artist, offset=offset,
-            lines=lines, w=w, h=h, dur=dur, lock=asyncio.Lock(),
+            dir=d, title=title, artist=artist, events=events,
+            w=w, h=h, dur=dur, lock=asyncio.Lock(),
         )
         await status.edit_text(
-            f"🎵 {title}\n👤 {artist}\n\nLyrics style chuno:",
+            f"🎵 {title}\n👤 {artist}\n{SOURCE_LABELS[source]}\n\nLyrics style chuno:",
             reply_markup=keyboard(nudge=False),
         )
     except Exception:
@@ -346,7 +487,7 @@ def main():
         filters.VIDEO | filters.AUDIO | filters.VOICE | filters.VIDEO_NOTE, handle_media
     ))
     app.add_error_handler(on_error)
-    print(f"Bot starting on {socket.gethostname()} (pid {os.getpid()})")
+    print(f"Bot starting on {socket.gethostname()} (pid {os.getpid()}) | whisper={'on' if GROQ_KEY else 'off'}")
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
 
 
