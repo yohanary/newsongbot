@@ -1,8 +1,11 @@
-import os, re, json, shutil, asyncio, subprocess, requests
+import os, re, json, shutil, socket, asyncio, logging, traceback, subprocess, requests
 from shazamio import Shazam
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (ApplicationBuilder, MessageHandler, CommandHandler,
                           CallbackQueryHandler, filters, ContextTypes)
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 TOKEN = os.getenv("BOT_TOKEN")
 WORK = os.path.abspath("work")
@@ -24,18 +27,50 @@ def run(cmd, **kw):
 
 
 def probe(path):
+    """returns (width, height, duration). width/height = 0 if no video stream"""
     out = run([
-        "ffprobe", "-v", "error", "-select_streams", "v:0",
-        "-show_entries", "stream=width,height:format=duration",
+        "ffprobe", "-v", "error",
+        "-show_entries",
+        "stream=codec_type,width,height:stream_tags=rotate:stream_side_data=rotation:format=duration",
         "-of", "json", path,
     ]).stdout
     d = json.loads(out)
-    s = d["streams"][0]
-    return int(s["width"]), int(s["height"]), float(d["format"]["duration"])
+    dur = float(d.get("format", {}).get("duration") or 0)
+    for s in d.get("streams", []):
+        if s.get("codec_type") == "video":
+            w, h = int(s["width"]), int(s["height"])
+            rot = 0
+            for sd in s.get("side_data_list", []) or []:
+                if "rotation" in sd:
+                    rot = int(float(sd["rotation"]))
+            if not rot:
+                rot = int(s.get("tags", {}).get("rotate", 0) or 0)
+            if abs(rot) % 180 == 90:
+                w, h = h, w
+            return w, h, dur
+    return 0, 0, dur
 
 
-def extract_audio(src, dst):
-    run(["ffmpeg", "-y", "-i", src, "-vn", "-ac", "1", "-ar", "44100", "-t", "30", dst])
+def extract_audio(src, dst, start=0, length=25):
+    run(["ffmpeg", "-y", "-ss", str(start), "-i", src, "-vn", "-ac", "1",
+         "-ar", "44100", "-t", str(length), dst])
+
+
+async def identify(src, dur, d):
+    """Try a few windows of the clip. Returns (track, offset) where offset =
+    song time (sec) at video time 0."""
+    starts = [s for s in (0, 15, 30) if s == 0 or s < dur - 6]
+    for st in starts:
+        wav = os.path.join(d, f"audio_{st}.mp3")
+        await asyncio.to_thread(extract_audio, src, wav, st)
+        result = await shazam.recognize(wav)
+        track = result.get("track")
+        if track:
+            off = 0.0
+            if result.get("matches"):
+                off = float(result["matches"][0].get("offset") or 0)
+            return track, off - st
+    return None, 0.0
 
 
 # ---------- lyrics (LRCLIB) ----------
@@ -156,23 +191,42 @@ def render(job, style, shift):
     if not events:
         raise ValueError("no lyric lines inside this video")
     d = job["dir"]
-    with open(os.path.join(d, "subs.ass"), "w", encoding="utf-8") as f:
+    ass_name = f"subs_{style}.ass"
+    with open(os.path.join(d, ass_name), "w", encoding="utf-8") as f:
         f.write(build_ass(style, events, job["w"], job["h"]))
     out_name = f"out_{style}.mp4"
     run([
-        "ffmpeg", "-y", "-i", "input", "-vf", "ass=subs.ass",
+        "ffmpeg", "-y", "-i", "input", "-vf", f"ass={ass_name}",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
         "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", out_name,
     ], cwd=d)
     return os.path.join(d, out_name)
 
 
-# ---------- telegram handlers ----------
+# ---------- telegram ----------
+def keyboard(nudge=True):
+    rows = [
+        [InlineKeyboardButton(STYLE_LABELS["classic"], callback_data="style:classic"),
+         InlineKeyboardButton(STYLE_LABELS["karaoke"], callback_data="style:karaoke")],
+        [InlineKeyboardButton(STYLE_LABELS["pop"], callback_data="style:pop"),
+         InlineKeyboardButton(STYLE_LABELS["neon"], callback_data="style:neon")],
+    ]
+    if nudge:
+        rows.append([
+            InlineKeyboardButton("⏪ Lyrics jaldi", callback_data="nudge:-0.5"),
+            InlineKeyboardButton("Lyrics der se ⏩", callback_data="nudge:0.5"),
+        ])
+    return InlineKeyboardMarkup(rows)
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Video bhejo, main song pehchan ke lyrics laga dunga 🎵\n"
-        "Lyrics aage/peeche ho to: /shift 1.5 (der se) ya /shift -1 (jaldi)"
+        "Video bhejo, main song pehchan ke lyrics laga dunga 🎵"
     )
+
+
+async def ping(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(f"pong from {socket.gethostname()} (pid {os.getpid()})")
 
 
 async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -184,104 +238,117 @@ async def handle_media(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text("File 20MB se badi hai, chhota clip bhejo.")
         return
 
-    old = context.user_data.get("job")
+    old = context.user_data.pop("job", None)
     if old:
         shutil.rmtree(old["dir"], ignore_errors=True)
     context.user_data["shift"] = 0.0
+    context.user_data["last_style"] = None
 
     status = await msg.reply_text("Sun raha hoon... 🎧")
+    d = os.path.join(WORK, f"{msg.chat_id}_{msg.message_id}")
     try:
-        d = os.path.join(WORK, f"{msg.chat_id}_{msg.message_id}")
         os.makedirs(d, exist_ok=True)
         src = os.path.join(d, "input")
-        wav = os.path.join(d, "audio.mp3")
-
         tg_file = await media.get_file()
         await tg_file.download_to_drive(src)
-        await asyncio.to_thread(extract_audio, src, wav)
 
-        result = await shazam.recognize(wav)
-        track = result.get("track")
+        w, h, dur = await asyncio.to_thread(probe, src)
+        track, offset = await identify(src, dur, d)
         if not track:
             await status.edit_text("Song nahi mila 😕 (clean audio wala clip try karo)")
+            shutil.rmtree(d, ignore_errors=True)
             return
 
         title, artist = track.get("title"), track.get("subtitle")
-        offset = 0.0
-        if result.get("matches"):
-            offset = float(result["matches"][0].get("offset") or 0)
+        if w == 0:
+            await status.edit_text(f"🎵 {title}\n👤 {artist}\n\nLyrics video ke liye audio nahi, video bhejo.")
+            shutil.rmtree(d, ignore_errors=True)
+            return
 
         await status.edit_text(f"🎵 {title} - {artist}\nLyrics dhundh raha hoon...")
         lines = await asyncio.to_thread(fetch_lyrics, title, artist)
         if not lines:
             await status.edit_text(f"🎵 {title} - {artist}\n\nIs song ke synced lyrics nahi mile 😕")
+            shutil.rmtree(d, ignore_errors=True)
             return
 
-        w, h, dur = await asyncio.to_thread(probe, src)
         context.user_data["job"] = dict(
             dir=d, title=title, artist=artist, offset=offset,
-            lines=lines, w=w, h=h, dur=dur,
+            lines=lines, w=w, h=h, dur=dur, lock=asyncio.Lock(),
         )
-
-        keyboard = [
-            [InlineKeyboardButton(STYLE_LABELS["classic"], callback_data="style:classic"),
-             InlineKeyboardButton(STYLE_LABELS["karaoke"], callback_data="style:karaoke")],
-            [InlineKeyboardButton(STYLE_LABELS["pop"], callback_data="style:pop"),
-             InlineKeyboardButton(STYLE_LABELS["neon"], callback_data="style:neon")],
-        ]
         await status.edit_text(
             f"🎵 {title}\n👤 {artist}\n\nLyrics style chuno:",
-            reply_markup=InlineKeyboardMarkup(keyboard),
+            reply_markup=keyboard(nudge=False),
         )
-    except Exception as e:
-        print("Error:", e)
+    except Exception:
+        print("handle_media error:\n", traceback.format_exc())
         await status.edit_text("Kuch gadbad ho gayi, dobara try karo.")
 
 
-async def on_style(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     await q.answer()
-    style = q.data.split(":")[1]
+    print("callback:", q.data, "from", q.from_user.id)
+
+    action, _, arg = q.data.partition(":")
     job = context.user_data.get("job")
     if not job or not os.path.exists(job["dir"]):
         await q.message.reply_text("Pehle video bhejo.")
         return
 
-    status = await q.message.reply_text(f"{STYLE_LABELS[style]} style mein bana raha hoon... ⏳")
-    try:
-        shift = context.user_data.get("shift", 0.0)
-        out = await asyncio.to_thread(render, job, style, shift)
-        if os.path.getsize(out) > 50 * 1024 * 1024:
-            await status.edit_text("Output 50MB se bada ho gaya, chhota clip try karo.")
+    if action == "style":
+        context.user_data["last_style"] = arg
+    elif action == "nudge":
+        if not context.user_data.get("last_style"):
+            await q.message.reply_text("Pehle koi style chuno.")
             return
-        with open(out, "rb") as f:
-            await q.message.reply_video(
-                video=f, caption=f"{job['title']} - {job['artist']}",
-                supports_streaming=True, read_timeout=120, write_timeout=120,
-            )
-        await status.delete()
-    except ValueError:
-        await status.edit_text("Is video ke time pe koi lyric line nahi aayi. /shift try karo.")
-    except Exception as e:
-        print("Render error:", e)
-        await status.edit_text("Video banane mein error aaya.")
+        context.user_data["shift"] = round(context.user_data.get("shift", 0.0) + float(arg), 2)
+
+    style = context.user_data["last_style"]
+    shift = context.user_data.get("shift", 0.0)
+
+    async with job["lock"]:
+        status = await q.message.reply_text(f"{STYLE_LABELS[style]} style mein bana raha hoon... ⏳")
+        try:
+            out = await asyncio.to_thread(render, job, style, shift)
+            if os.path.getsize(out) > 50 * 1024 * 1024:
+                await status.edit_text("Output 50MB se bada ho gaya, chhota clip try karo.")
+                return
+            with open(out, "rb") as f:
+                await q.message.reply_video(
+                    video=f,
+                    caption=f"{job['title']} - {job['artist']}\n⏱ shift: {shift}s",
+                    reply_markup=keyboard(),
+                    supports_streaming=True, read_timeout=120, write_timeout=120,
+                )
+            await status.delete()
+        except ValueError:
+            await status.edit_text("Is video ke time pe koi lyric line nahi aayi. Lyrics jaldi/der se button try karo.")
+        except Exception as e:
+            print("Render error:", e)
+            if getattr(e, "stderr", None):
+                print(e.stderr.decode(errors="ignore")[-1500:])
+            await status.edit_text("Video banane mein error aaya.")
 
 
-async def shift_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    try:
-        val = float(context.args[0])
-    except (IndexError, ValueError):
-        await update.message.reply_text("Use: /shift 1.5 (lyrics der se) ya /shift -1 (jaldi)")
-        return
-    context.user_data["shift"] = val
-    await update.message.reply_text(f"Shift = {val}s set. Ab style button dobara dabao.")
+async def on_error(update, context: ContextTypes.DEFAULT_TYPE):
+    print("".join(traceback.format_exception(None, context.error, context.error.__traceback__)))
 
 
-app = ApplicationBuilder().token(TOKEN).build()
-app.add_handler(CommandHandler("start", start))
-app.add_handler(CommandHandler("shift", shift_cmd))
-app.add_handler(CallbackQueryHandler(on_style, pattern=r"^style:"))
-app.add_handler(MessageHandler(
-    filters.VIDEO | filters.AUDIO | filters.VOICE | filters.VIDEO_NOTE, handle_media
-))
-app.run_polling()
+def main():
+    if not TOKEN:
+        raise SystemExit("BOT_TOKEN env var set nahi hai")
+    app = ApplicationBuilder().token(TOKEN).concurrent_updates(True).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("ping", ping))
+    app.add_handler(CallbackQueryHandler(on_button, pattern=r"^(style|nudge):"))
+    app.add_handler(MessageHandler(
+        filters.VIDEO | filters.AUDIO | filters.VOICE | filters.VIDEO_NOTE, handle_media
+    ))
+    app.add_error_handler(on_error)
+    print(f"Bot starting on {socket.gethostname()} (pid {os.getpid()})")
+    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
+
+
+if __name__ == "__main__":
+    main()
